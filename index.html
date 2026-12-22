@@ -222,11 +222,25 @@
   <div class="title">Consultas de Consumo</div>
   <div class="bar"><div></div></div>
   <div class="msg" id="loading-msg">Descomprimiendo datos&hellip;</div>
+  <form id="login" style="display:none" autocomplete="off">
+    <div class="msg" id="login-title">Acceso restringido. Ingresa la clave de acceso.</div>
+    <input id="login-pw" type="password" placeholder="Clave de acceso" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <label class="rem"><input type="checkbox" id="login-rem" checked> Recordar en este teléfono</label>
+    <button type="submit" id="login-go">Entrar</button>
+    <div class="msg err" id="login-err"></div>
+  </form>
 </div>
+<style>
+  #login{display:flex;flex-direction:column;gap:10px;align-items:center;width:min(320px,86vw);}
+  #login input[type=password]{width:100%;padding:12px;font-size:16px;border-radius:8px;border:1px solid #5560A8;background:#fff;color:#111;}
+  #login button{width:100%;padding:12px;font-size:15px;font-weight:700;border:0;border-radius:8px;background:#00D1E6;color:#10163F;cursor:pointer;}
+  #login .rem{font-size:13px;color:#B9BDE0;display:flex;gap:8px;align-items:center;}
+  #login .err{color:#FF8A80;min-height:18px;}
+</style>
 
 <div id="near-banner" role="status" aria-live="assertive">
   <div class="nb-head"><span id="nb-title">📍 Buscando tu ubicación…</span><button class="nb-stop" id="nb-stop" type="button">Detener</button></div>
-  <div class="nb-sub">Radio: <select id="nb-radius"><option value="100">100 m</option><option value="200">200 m</option><option value="300" selected>300 m</option><option value="500">500 m</option><option value="1000">1 km</option></select> · La alerta funciona con la app abierta y la pantalla encendida.</div>
+  <div class="nb-sub">Radio: <select id="nb-radius"><option value="100">100 m</option><option value="200">200 m</option><option value="300" selected>300 m</option><option value="500">500 m</option><option value="1000">1 km</option><option value="2000">2 km</option><option value="3000">3 km</option></select> · La alerta funciona con la app abierta y la pantalla encendida.</div>
   <div id="nb-list"></div>
 </div>
 <div id="app">
@@ -395,11 +409,34 @@ async function boot(){
     loadingMsg.textContent = 'Decodificando archivo…';
     loadingMsg.textContent = 'Descargando datos…';
     let resp;
-    try{ resp = await fetch('data.xz', {cache:'no-cache'}); }catch(e){ throw new Error('No se pudo descargar data.xz. Esta versión debe abrirse desde su enlace web (https), no como archivo local.'); }
-    if(!resp.ok) throw new Error('No se encontró data.xz (código '+resp.status+'). Verifica que esté subido junto a index.html.');
-    loadingMsg.textContent = 'Descomprimiendo datos…';
+    try{ resp = await fetch('data.enc', {cache:'no-cache'}); }catch(e){ throw new Error('No se pudo descargar data.enc. Esta versión debe abrirse desde su enlace web (https), no como archivo local.'); }
+    if(!resp.ok) throw new Error('No se encontró data.enc (código '+resp.status+'). Verifica que esté subido junto a index.html.');
+    const enc = new Uint8Array(await resp.arrayBuffer());
+    if(!(window.crypto && crypto.subtle)) throw new Error('Este navegador necesita una conexión segura (https) para descifrar los datos.');
+    const tryDecrypt = async (pw)=>{
+      try{
+        const salt=enc.subarray(0,16), iv=enc.subarray(16,28), ct=enc.subarray(28);
+        const km=await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+        const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:250000,hash:'SHA-256'}, km, {name:'AES-GCM',length:256}, false, ['decrypt']);
+        return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv}, key, ct));
+      }catch(e){ return null; }
+    };
+    let plain=null, saved=null;
+    try{ saved=localStorage.getItem('cc_clave'); }catch(e){}
+    if(saved){ loadingMsg.textContent='Verificando acceso…'; plain=await tryDecrypt(saved); if(!plain){ try{localStorage.removeItem('cc_clave');}catch(e){} } }
+    const form=document.getElementById('login'), pwEl=document.getElementById('login-pw'), errEl=document.getElementById('login-err');
+    while(!plain){
+      loadingMsg.style.display='none'; form.style.display='flex'; pwEl.focus();
+      const pw = await new Promise(res=>{ form.onsubmit=(e)=>{ e.preventDefault(); res(pwEl.value); }; });
+      errEl.textContent=''; document.getElementById('login-go').disabled=true; document.getElementById('login-go').textContent='Verificando…';
+      plain=await tryDecrypt(pw.trim());
+      document.getElementById('login-go').disabled=false; document.getElementById('login-go').textContent='Entrar';
+      if(plain){ if(document.getElementById('login-rem').checked){ try{localStorage.setItem('cc_clave',pw.trim());}catch(e){} } }
+      else { errEl.textContent='Clave incorrecta. Intenta de nuevo.'; pwEl.value=''; }
+    }
+    form.style.display='none'; loadingMsg.style.display=''; loadingMsg.textContent='Descomprimiendo datos…';
     const XzStream = window['xz-decompress'].XzReadableStream;
-    const text = await new Response(new XzStream(resp.body)).text();
+    const text = await new Response(new XzStream(new Blob([plain]).stream())).text();
     loadingMsg.textContent = 'Preparando índices…';
     const data = JSON.parse(text);
     COLS = data.cols;
@@ -509,7 +546,7 @@ function nearUpdate(pos){
   const hits=[];
   for(const i of NEAR.pts){
     const r=ROWS[i];
-    if(Math.abs(r[C.LAT]-la)>0.02 || Math.abs(r[C.LON]-lo)>0.02) continue;   // descarte rápido (~2 km)
+    if(Math.abs(r[C.LAT]-la)>0.04 || Math.abs(r[C.LON]-lo)>0.04) continue;   // descarte rápido (~4 km)
     const d=distM(la,lo,r[C.LAT],r[C.LON]);
     if(d<=rad) hits.push([d,i]);
   }
@@ -518,10 +555,10 @@ function nearUpdate(pos){
   const fresh=hits.filter(h=>!NEAR.seen.has(h[1]));
   document.getElementById('nb-title').textContent = hits.length
     ? '🚩 '+hits.length+(hits.length===1?' caso de fraude cerca':' casos de fraude cerca')+' (precisión ±'+Math.round(pos.coords.accuracy)+' m)'
-    : '📍 Sin casos de fraude en '+(rad>=1000?'1 km':rad+' m')+' (precisión ±'+Math.round(pos.coords.accuracy)+' m)';
+    : '📍 Sin casos de fraude en '+(rad>=1000?(rad/1000)+' km':rad+' m')+' (precisión ±'+Math.round(pos.coords.accuracy)+' m)';
   document.getElementById('nb-list').innerHTML = hits.slice(0,8).map(([d,i])=>{
     const r=ROWS[i];
-    return '<button class="nb-item" data-idx="'+i+'"><b>'+Math.round(d)+' m</b> · '+escapeHtml(r[C.CLIENTE]||'—')+
+    return '<button class="nb-item" data-idx="'+i+'"><b>'+(d>=1000?(d/1000).toFixed(2)+' km':Math.round(d)+' m')+'</b> · '+escapeHtml(r[C.CLIENTE]||'—')+
       '<span>'+escapeHtml(r[C.DIRECCION]||'')+' · '+escapeHtml(((r[C.OBSERVACION]||'')+' '+(r[C.COMENTARIO]||'')).trim())+'</span></button>';
   }).join('');
   if(fresh.length){
